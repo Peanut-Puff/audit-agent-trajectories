@@ -80,6 +80,25 @@ class HtmlPresentationTests(unittest.TestCase):
         self.assertNotIn("not-for-html", json.dumps(view))
         self.assertNotIn("private-command", json.dumps(view))
 
+    def test_invalid_usage_is_missing_in_curve_stage_and_ledger_reconciliation(self) -> None:
+        rounds = normalized_rounds()
+        rounds[0].update(input_tokens=-5, cache_read_tokens=0)
+        rounds[1].update(input_tokens=float("inf"))
+        rounds[2].update(input_tokens=0, cache_read_tokens=0)
+        data = annotations()
+        data["trials"]["left/task"]["semantic_stages"][0]["round_keys"] = ["r1", "r2", "r3"]
+        trial = render.build_view([payload()], data, rounds)["trials"][0]
+        points = trial["curves"][0]["points"]
+        self.assertEqual([point["input"] for point in points], [None, None, 0])
+        self.assertEqual([point["usage"]["uncached"] for point in points], [None, None, 0])
+        stage = trial["semantic_stages"][0]
+        self.assertEqual((stage["input_observed"], stage["input_missing"]), (0, 2))
+        self.assertEqual((stage["uncached_observed"], stage["uncached_missing"]), (0, 2))
+        reconciliation = trial["reconciliation"]
+        self.assertEqual(reconciliation["observed_input"], 0)
+        self.assertEqual(reconciliation["missing_input_rounds"], 2)
+        self.assertEqual(reconciliation["ledger_minus_observed"], 50)
+
     def test_semantic_stages_reject_cross_session_gaps_order_and_duplicate_ids(self) -> None:
         for error in ("session", "gap", "order", "id"):
             data, rounds = annotations(), normalized_rounds()

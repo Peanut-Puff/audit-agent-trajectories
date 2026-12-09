@@ -35,4 +35,11 @@ assert.equal(result.results[2].estimate, 0);
 assert.equal(result.results[3].tasks, 1);
 assert.deepEqual(result.results[3].interval, [5, 5]);
 assert.equal(result.results[3].ratio, null, "zero baseline excluded from ratios");
+const fallback = calculate({...message, samples: 0});
+assert.deepEqual(fallback, {
+  version: result.version,
+  results: result.results.map(row => ({...row, interval: null}))
+}, "worker fallback preserves descriptive statistics");
+const workerFunction = vm.runInNewContext("(" + context.jobStatistics.toString() + ")");
+assert.deepEqual(JSON.parse(JSON.stringify(workerFunction(message))), result, "worker is self-contained");
 console.log("Job statistics: deterministic intervals, task clusters, missing values, medians and zero baselines passed");

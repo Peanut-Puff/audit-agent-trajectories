@@ -18,13 +18,16 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 import audit_trajectories as audit
-import classify_round_actions as actions
+from artifact_io import atomic_write, read_jsonl
+from trajectory_events import load_normalized
 import classify_round_stages as stages
 
 
 PRESENTATION_VERSION = "trial-html/1"
 ANNOTATION_VERSION = "trial-presentation/1"
 ASSETS = Path(__file__).resolve().parents[1] / "assets" / "html"
+USAGE_FIELDS = {"input": "input_tokens", "output": "output_tokens",
+                "reasoning": "reasoning_tokens", "cache": "cache_read_tokens"}
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -50,8 +53,8 @@ def load_audit(source: Path) -> dict[str, Any]:
         generated = source.parent if expanded_manifest else source / "generated"
         payload = {
             "manifest": read_json(generated / "manifest.json"),
-            "trials": actions.load_jsonl(generated / "trials.jsonl"),
-            "candidates": actions.load_jsonl(generated / "candidates.jsonl"),
+            "trials": list(read_jsonl(generated / "trials.jsonl")),
+            "candidates": list(read_jsonl(generated / "candidates.jsonl")),
         }
         selection_path = generated / "selection.csv"
         if selection_path.is_file():
@@ -66,13 +69,13 @@ def load_audit(source: Path) -> dict[str, Any]:
     records = payload.get("trials")
     if not isinstance(records, list) or not records or not all(isinstance(row, dict) for row in records):
         raise ValueError(f"expected nonempty audit.trials: {source}")
-    payload["findings"] = actions.load_jsonl(findings) if findings.is_file() else []
+    payload["findings"] = list(read_jsonl(findings)) if findings.is_file() else []
     payload["source"] = str(source)
     return payload
 
 
 def numeric(value: Any) -> bool:
-    return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
+    return type(value) is int or isinstance(value, float) and math.isfinite(value)
 
 
 def clean(value: Any) -> Any:
@@ -113,24 +116,28 @@ def metric(label: str, value: Any, source: Any, evidence: Evidence, unit: str = 
     return {"label": label, "value": value, "unit": unit, "ref": ref, "note": note, "valid": int(present)}
 
 
+def request_usage(row: dict[str, Any], semantics: str) -> dict[str, int | float | None]:
+    values = {}
+    for name, field in USAGE_FIELDS.items():
+        value = row.get(field)
+        values[name] = value if numeric(value) and value >= 0 else None
+    reported, cached = values["input"], values["cache"]
+    values["uncached"] = None
+    if semantics == "excludes_cache":
+        values["uncached"] = reported
+    elif semantics == "includes_cache" and reported is not None and cached is not None and cached <= reported:
+        values["uncached"] = reported - cached
+    return values
+
+
 def summarize_usage(rows: list[dict[str, Any]], semantics: str) -> dict[str, Any]:
-    """Observed subtotals only. Missing metrics remain null, never synthetic zero."""
-    summary: dict[str, Any] = {}
-    fields = {"input": "input_tokens", "output": "output_tokens", "reasoning": "reasoning_tokens", "cache": "cache_read_tokens"}
-    for label, field in fields.items():
-        values = [row[field] for row in rows if numeric(row.get(field)) and row[field] >= 0]
-        summary[label + "_observed"] = sum(values) if values else None
-        summary[label + "_missing"] = len(rows) - len(values)
-    fresh = []
-    for row in rows:
-        value, cached = row.get("input_tokens"), row.get("cache_read_tokens")
-        if not numeric(value) or value < 0:
-            continue
-        if semantics == "excludes_cache":
-            fresh.append(value)
-        elif semantics == "includes_cache" and numeric(cached) and 0 <= cached <= value:
-            fresh.append(value - cached)
-    summary.update(uncached_observed=sum(fresh) if fresh else None, uncached_missing=len(rows) - len(fresh))
+    """Sum observations and count gaps independently for each metric."""
+    usage = [request_usage(row, semantics) for row in rows]
+    summary = {}
+    for field in (*USAGE_FIELDS, "uncached"):
+        values = [row[field] for row in usage if row[field] is not None]
+        summary[field + "_observed"] = sum(values) if values else None
+        summary[field + "_missing"] = len(rows) - len(values)
     return summary
 
 
@@ -153,11 +160,11 @@ def prepare_trial(payload: dict[str, Any], record: dict[str, Any], annotation: d
     semantics = annotation.get("input_token_semantics", "unknown")
     if semantics not in {"includes_cache", "excludes_cache", "unknown"}:
         raise ValueError(f"invalid input_token_semantics for {key}")
-    round_keys = [row["round_key"] for row in own_rounds]
-    if len(round_keys) != len(set(round_keys)):
+    by_round = {row["round_key"]: row for row in own_rounds}
+    if len(own_rounds) != len(by_round):
         raise ValueError(f"duplicate normalized round_key for {key}")
     elapsed = annotation.get("round_elapsed_sec") or {}
-    if not isinstance(elapsed, dict) or any(k not in round_keys or not numeric(v) or v < 0 for k, v in elapsed.items()):
+    if not isinstance(elapsed, dict) or any(k not in by_round or not numeric(v) or v < 0 for k, v in elapsed.items()):
         raise ValueError(f"round_elapsed_sec must map known round keys to nonnegative seconds: {key}")
     if elapsed and not annotation.get("evidence_refs"):
         raise ValueError(f"request times require evidence_refs: {key}")
@@ -169,20 +176,17 @@ def prepare_trial(payload: dict[str, Any], record: dict[str, Any], annotation: d
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in classified:
         grouped.setdefault(str(row.get("session_id")), []).append(row)
+    session_positions: dict[str, dict[str, int]] = {}
     for session, rows in grouped.items():
         totals = {field: 0 for field in ("input", "output", "reasoning", "uncached")}
         gaps = {field: False for field in totals}
         last_time = -1.0
         points = []
+        positions = session_positions[session] = {}
         for row in sorted(rows, key=lambda item: item.get("round_index", 0)):
-            usage = {field: row.get(field) if numeric(row.get(field)) and row[field] >= 0 else None
-                     for field in ("input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens")}
-            value, cached = usage["input_tokens"], usage["cache_read_tokens"]
-            uncached = (value - cached if semantics == "includes_cache" and value is not None
-                        and cached is not None and cached <= value else
-                        value if semantics == "excludes_cache" else None)
-            values = {"input": value, "output": usage["output_tokens"],
-                      "reasoning": usage["reasoning_tokens"], "uncached": uncached}
+            positions[row["round_key"]] = len(positions)
+            usage = request_usage(row, semantics)
+            values = {field: usage[field] for field in totals}
             cumulative = {}
             for field, observed in values.items():
                 gaps[field] = gaps[field] or observed is None
@@ -195,13 +199,14 @@ def prepare_trial(payload: dict[str, Any], record: dict[str, Any], annotation: d
             if time is not None:
                 last_time = time
             ref = evidence.add(f"请求 {row.get('round_index')} / {session}",
-                               {**select_fields(row, "round_key round_id round_index session_id stage action"), **usage,
-                                "elapsed_sec": time, "input_token_semantics": semantics, "uncached_input_tokens": uncached},
+                               {**select_fields(row, "round_key round_id round_index session_id stage action"),
+                                **{field: usage[name] for name, field in USAGE_FIELDS.items()},
+                                "elapsed_sec": time, "input_token_semantics": semantics, "uncached_input_tokens": usage["uncached"]},
                                {"events": row.get("source"), "annotation_sources": annotation.get("evidence_refs")},
                                "归一化请求的报告输入；未声明缓存关系时不能等同完整上下文。时间来自独立标注。")
-            points.append({"n": row.get("round_index"), "input": value, "cumulative": cumulative["input"],
+            points.append({"n": row.get("round_index"), "input": usage["input"], "cumulative": cumulative["input"],
                            "cumulative_output": cumulative["output"], "cumulative_reasoning": cumulative["reasoning"],
-                           "cumulative_uncached": cumulative["uncached"], "usage": {**values},
+                           "cumulative_uncached": cumulative["uncached"], "usage": values,
                            "elapsed": time, "ref": ref, "gap": gaps["input"], "gaps": gaps.copy()})
             points_by_key[row["round_key"]] = points[-1]
         curves.append({"session": session, "points": points})
@@ -209,18 +214,18 @@ def prepare_trial(payload: dict[str, Any], record: dict[str, Any], annotation: d
     assigned: set[str] = set()
     alignment_keys: set[str] = set()
     stage_ids: set[str] = set()
-    session_positions = {session: {row["round_key"]: index for index, row in enumerate(sorted(rows, key=lambda r: r.get("round_index", 0)))}
-                         for session, rows in grouped.items()}
     last_position: dict[str, int] = {}
     semantic = []
     for phase_index, phase in enumerate(annotation.get("semantic_stages", []), 1):
         if not isinstance(phase, dict) or not isinstance(phase.get("round_keys"), list) or not phase["round_keys"]:
             raise ValueError(f"semantic stage requires nonempty round_keys: {key}")
         members = phase["round_keys"]
-        if len(set(members)) != len(members) or set(members) - set(round_keys) or assigned.intersection(members):
+        if any(not isinstance(member, str) or member not in by_round for member in members):
+            raise ValueError(f"unknown semantic stage rounds: {key}")
+        if len(set(members)) != len(members) or assigned.intersection(members):
             raise ValueError(f"unknown or overlapping semantic stage rounds: {key}")
         assigned.update(members)
-        rows = [row for row in own_rounds if row["round_key"] in members]
+        rows = [by_round[member] for member in members]
         sessions = {str(row.get("session_id")) for row in rows}
         if len(sessions) != 1:
             raise ValueError(f"semantic stage cannot join sessions: {key}")
@@ -254,19 +259,19 @@ def prepare_trial(payload: dict[str, Any], record: dict[str, Any], annotation: d
             semantic.append(item)
             for member in members:
                 points_by_key[member].update(semantic_title=item["title"], semantic_ref=item["ref"])
-    observed = [row["input_tokens"] for row in own_rounds if numeric(row.get("input_tokens"))]
-    observed_total = sum(observed) if observed else None
+    usage_subtotals = summarize_usage(own_rounds, semantics)
+    observed_total = usage_subtotals["input_observed"]
+    missing_input = usage_subtotals["input_missing"]
     ledger_input = tokens.get("input_tokens")
     reconciliation = {
-        "normalized_rounds": len(own_rounds), "observed_input_rounds": len(observed),
-        "missing_input_rounds": len(own_rounds) - len(observed), "observed_input": observed_total,
+        "normalized_rounds": len(own_rounds), "observed_input_rounds": len(own_rounds) - missing_input,
+        "missing_input_rounds": missing_input, "observed_input": observed_total,
         "trial_ledger_input": ledger_input, "semantic_assigned_rounds": len(assigned),
         "unassigned_or_auxiliary_rounds": len(own_rounds) - len(assigned),
         "ledger_minus_observed": ledger_input - observed_total if numeric(ledger_input) and observed_total is not None else None,
-        "time_annotated_rounds": len(elapsed), "unexplained_time_sec": None,
+        "time_annotated_rounds": len(elapsed), "unexplained_time_sec": None, "usage_subtotals": usage_subtotals,
         "note": "差额只有确认同一请求总体与 token 口径后才能解释；未解释时间保持未知，生命周期 phase 可能重叠。",
     }
-    reconciliation["usage_subtotals"] = summarize_usage(own_rounds, semantics)
     reconciliation_ref = evidence.add("阶段与账本对账", reconciliation, source)
 
     def m(label: str, value: Any, unit: str = "", note: str = "", provenance: Any = None) -> dict[str, Any]:
@@ -486,11 +491,7 @@ def prepare_alignment_contributions(views: list[dict[str, Any]], groups: list[di
             exclusions.append("逐请求指标不可用")
         totals = [v["tokens"].get(ledger_field) if ledger_field else None for v in views]
         if metric_name == "uncached_observed":
-            totals = []
-            for v in views:
-                value, cached = v["tokens"].get("input_tokens"), v["tokens"].get("cache_read_tokens")
-                totals.append(value - cached if v["semantics"] == "includes_cache" and numeric(value) and numeric(cached) and 0 <= cached <= value else
-                              value if v["semantics"] == "excludes_cache" and numeric(value) else None)
+            totals = [request_usage(v["tokens"], v["semantics"])["uncached"] for v in views]
         canonical = all(numeric(x) for x in totals)
         if not canonical:
             totals = observed
@@ -708,7 +709,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     annotations = read_json(args.annotations) if getattr(args, "annotations", None) else None
     rounds, calls = [], []
     if normalized:
-        _, rounds, calls = actions.load_normalized(normalized.resolve())
+        _, rounds, calls = load_normalized(normalized.resolve())
     job_scope = is_job_scope(payloads)
     view = build_job_view(payloads, annotations, rounds, calls) if job_scope else build_view(payloads, annotations, rounds, calls)
     artifacts = []
@@ -750,7 +751,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             for target, _, _ in artifacts:
                 (staging / target.name).replace(target)
     output.parent.mkdir(parents=True, exist_ok=True)
-    audit.atomic_write(output, render_document(view))
+    atomic_write(output, render_document(view))
     return {"output": str(output), "trials": len(view["trials"]), "presentation_version": view["presentation_version"],
             "detail_pages": len(artifacts),
             "manual_files_preserved": True}

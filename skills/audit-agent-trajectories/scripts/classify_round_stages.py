@@ -9,16 +9,17 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
-import classify_round_actions as actions
+from artifact_io import write_json, write_jsonl
+from classify_round_actions import classify_rows
+from trajectory_events import SCHEMA_VERSION as INPUT_SCHEMA_VERSION, load_normalized
 
 
-SCRIPT_VERSION = "1.0.0"
-INPUT_SCHEMA_VERSION = "trajectory-events/1"
+SCRIPT_VERSION = "1.0.1"
 SCHEMA_VERSION = "round-stages/1"
-METHODOLOGY_VERSION = "2.10.0"
+METHODOLOGY_VERSION = "2.10.1"
 RULE_VERSION = "ebivp-stage-projection/1.0"
 
 
@@ -136,7 +137,7 @@ def project_stages(
     rounds: Sequence[dict[str, Any]],
     calls: Sequence[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    action_rows = actions.classify_rows(rounds, calls)
+    action_rows = classify_rows(rounds, calls)
     status_by_round = validation_statuses(calls)
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in action_rows:
@@ -173,26 +174,11 @@ def stage_views(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return output
 
 
-def atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
-
-
-def write_json(path: Path, value: Any) -> None:
-    atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-
-
-def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
-    atomic_write(path, "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows))
-
-
 def run(args: argparse.Namespace) -> dict[str, Any]:
     source = args.normalized.resolve()
     output = args.output.resolve()
     include_rounds = bool(getattr(args, "include_rounds", False))
-    _, rounds, calls = actions.load_normalized(source)
+    _, rounds, calls = load_normalized(source)
     boundaries, classified = project_stages(rounds, calls)
     views = stage_views(classified)
 
