@@ -28,6 +28,8 @@ trajectory-events.jsonl
 
 事件包用 `record_type=manifest|trial|round|tool_call` 区分记录。需要拆分 JSONL、CSV 镜像和 trial 清单时显式加 `--output-level full`。输出不复制 prompt、reasoning、命令、参数或 observation；命令和目标只保存短 SHA-256 fingerprint，原始证据通过路径、ZIP member、session、round 和 tool ID 定位。
 
+切换 compact/full 时使用不同的输出目录。归一化保留同批次内轨迹缺失或归档损坏的 Trial，`round_coverage` 标记覆盖程度，`warnings` 记录证据缺口。
+
 ## 动作分类
 
 ```bash

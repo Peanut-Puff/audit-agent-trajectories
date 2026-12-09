@@ -4,24 +4,30 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
+import math
 import re
 import shlex
 import shutil
+import sys
 import tempfile
 import zipfile
+import zlib
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, BinaryIO, Sequence
 
 
-SCRIPT_VERSION = "1.0.0"
-SCHEMA_VERSION = "trajectory-events/1"
-METHODOLOGY_VERSION = "2.10.0"
-RULE_VERSION = "trajectory-event-normalization/1.0"
+sys.dont_write_bytecode = True
+from artifact_io import load_json, write_csv, write_json, write_jsonl
+from trajectory_events import MANIFEST_NAME, PACKED_NAME, SCHEMA_VERSION, pack_events, packed_layout
+
+
+SCRIPT_VERSION = "1.0.1"
+METHODOLOGY_VERSION = "2.10.1"
+RULE_VERSION = "trajectory-event-normalization/1.1"
 HASH_LIMIT = 64 * 1024 * 1024
 
 DIRECT_EXPLORATION_TOOLS = {
@@ -218,14 +224,7 @@ def operation_tags(
 def load_json_bytes(value: bytes, default: Any = None) -> Any:
     try:
         return json.loads(value.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return default
-
-
-def load_json_path(path: Path, default: Any = None) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeError, ValueError):
         return default
 
 
@@ -273,7 +272,7 @@ def opencode_exit_code(state: dict[str, Any]) -> int | None:
     return None
 
 
-def result_status(call: dict[str, Any]) -> str:
+def result_status(call: dict[str, Any], tags: Sequence[str]) -> str:
     if call.get("is_error") is True:
         return "failure"
     status = str(call.get("status") or "").lower()
@@ -283,12 +282,8 @@ def result_status(call: dict[str, Any]) -> str:
     match = EXIT_CODE_RE.search(output)
     if match:
         return "success" if int(match.group(1)) == 0 else "failure"
-    if "verification" in operation_tags(
-        call.get("tool_name") or "", call.get("_arguments"), call.get("validation_kind"),
-        call.get("validation_classification"),
-    ):
-        if FAILED_VALIDATION_OUTPUT_RE.search(output):
-            return "failure"
+    if "verification" in tags and FAILED_VALIDATION_OUTPUT_RE.search(output):
+        return "failure"
     if status in {"completed", "success", "ok"}:
         return "success"
     return "unknown"
@@ -311,7 +306,11 @@ def usage_fields(values: Any) -> dict[str, int | float | None]:
             candidates.append(cache.get("read"))
         if field == "cache_write_tokens":
             candidates.append(cache.get("write"))
-        value = next((item for item in candidates if isinstance(item, (int, float)) and not isinstance(item, bool)), None)
+        value = next((
+            item for item in candidates
+            if (type(item) is int and item >= 0)
+            or (isinstance(item, float) and item >= 0 and math.isfinite(item))
+        ), None)
         output[field] = value
     return output
 
@@ -350,30 +349,18 @@ def finalize_records(rounds: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
     public_rounds: list[dict[str, Any]] = []
     public_calls: list[dict[str, Any]] = []
     for request in rounds:
-        calls = request.pop("_calls", [])
+        calls = request.get("_calls", [])
         key = round_key(request)
-        tag_counts = Counter(
-            tag
-            for call in calls
-            for tag in operation_tags(
-                call["tool_name"], call["_arguments"], call.get("validation_kind"),
-                call.get("validation_classification"),
-            )
-        )
-        statuses = Counter(result_status(call) for call in calls)
-        public_rounds.append({
-            **request,
-            "methodology_version": METHODOLOGY_VERSION,
-            "schema_version": SCHEMA_VERSION,
-            "rule_version": RULE_VERSION,
-            "round_key": key,
-            "tool_call_count": len(calls),
-            "tool_names": [call["tool_name"] for call in calls],
-            "operation_tag_counts": dict(sorted(tag_counts.items())),
-            "tool_result_status_counts": dict(sorted(statuses.items())),
-        })
+        tag_counts: Counter[str] = Counter()
+        statuses: Counter[str] = Counter()
         for index, call in enumerate(calls, 1):
             arguments = call["_arguments"]
+            tags = operation_tags(
+                call["tool_name"], arguments, call.get("validation_kind"), call.get("validation_classification"),
+            )
+            status = result_status(call, tags)
+            tag_counts.update(tags)
+            statuses[status] += 1
             public_calls.append({
                 "methodology_version": METHODOLOGY_VERSION,
                 "schema_version": SCHEMA_VERSION,
@@ -391,19 +378,27 @@ def finalize_records(rounds: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
                 "tool_id": call.get("tool_id"),
                 "raw_tool_name": call["raw_tool_name"],
                 "tool_name": call["tool_name"],
-                "operation_tags": operation_tags(
-                    call["tool_name"], arguments, call.get("validation_kind"),
-                    call.get("validation_classification"),
-                ),
+                "operation_tags": tags,
                 "validation_kind": call.get("validation_kind"),
                 "validation_classification": call.get("validation_classification"),
                 "argument_keys": sorted(str(item) for item in arguments),
                 "command_fingerprint": fingerprint(command_from(arguments)),
                 "target_fingerprint": fingerprint(target_from(arguments)),
-                "result_status": result_status(call),
+                "result_status": status,
                 "source_kind": request.get("source_kind"),
                 "source": request.get("source"),
             })
+        public_rounds.append({
+            **{field: value for field, value in request.items() if field != "_calls"},
+            "methodology_version": METHODOLOGY_VERSION,
+            "schema_version": SCHEMA_VERSION,
+            "rule_version": RULE_VERSION,
+            "round_key": key,
+            "tool_call_count": len(calls),
+            "tool_names": [call["tool_name"] for call in calls],
+            "operation_tag_counts": dict(sorted(tag_counts.items())),
+            "tool_result_status_counts": dict(sorted(statuses.items())),
+        })
     return public_rounds, public_calls
 
 
@@ -420,7 +415,7 @@ def trajectory_rounds(
     steps_by_round: dict[str, list[dict[str, Any]]] = defaultdict(list)
     synthetic_order: list[str] = []
     for index, step in enumerate(steps, 1):
-        if str(step.get("source") or "").lower() != "agent":
+        if not isinstance(step, dict) or str(step.get("source") or "").lower() != "agent":
             continue
         current_id = str(step.get("round_id") or f"synthetic-{index:06d}")
         if current_id not in steps_by_round:
@@ -430,6 +425,8 @@ def trajectory_rounds(
     ordered: list[tuple[str, dict[str, Any]]] = []
     seen: set[str] = set()
     for item in rounds_data:
+        if not isinstance(item, dict):
+            continue
         current_id = str(item.get("round_id") or f"round-{len(ordered) + 1:06d}")
         ordered.append((current_id, item))
         seen.add(current_id)
@@ -499,7 +496,10 @@ def native_bitfun_rounds(
         for line_number, raw_line in enumerate(handle, 1):
             try:
                 envelope = json.loads(raw_line.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
+            except ValueError:
+                invalid += 1
+                continue
+            if not isinstance(envelope, dict):
                 invalid += 1
                 continue
             event = envelope.get("event") if isinstance(envelope.get("event"), dict) else {}
@@ -597,7 +597,10 @@ def native_opencode_rounds(
         for line_number, raw_line in enumerate(handle, 1):
             try:
                 event = json.loads(raw_line.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
+            except ValueError:
+                invalid += 1
+                continue
+            if not isinstance(event, dict):
                 invalid += 1
                 continue
             event_type = event.get("type")
@@ -701,7 +704,7 @@ def bitfun_rounds(bundle: zipfile.ZipFile, base: dict[str, Any], source: str) ->
         actor = actor_fields(metadata_by_session.get(session_id, {}))
         pending: dict[str, dict[str, Any]] = {}
         for index, name in enumerate(sorted(trace_by_session[session_id]), 1):
-            record = load_json_bytes(bundle.read(name), {})
+            record = load_json_bytes(bundle.read(name))
             if not isinstance(record, dict):
                 warnings.append(f"invalid request trace: {source}!/{name}")
                 continue
@@ -764,7 +767,10 @@ def opencode_rounds(bundle: zipfile.ZipFile, base: dict[str, Any], source: str) 
         for line_number, raw_line in enumerate(handle, 1):
             try:
                 event = json.loads(raw_line.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
+            except ValueError:
+                malformed += 1
+                continue
+            if not isinstance(event, dict):
                 malformed += 1
                 continue
             part = event.get("part") if isinstance(event.get("part"), dict) else {}
@@ -821,10 +827,9 @@ def rounds_from_agent_bundle(bundle: zipfile.ZipFile, base: dict[str, Any], sour
     trajectories = [name for name in names if name.endswith("agent/trajectory.json") or name.endswith("/trajectory.json")]
     if trajectories:
         name = min(trajectories, key=len)
-        trajectory = load_json_bytes(bundle.read(name), {})
+        trajectory = load_json_bytes(bundle.read(name))
         if isinstance(trajectory, dict):
-            adapter = str(nested(trajectory, "agent", "name", default="harbor-generic") or "harbor-generic")
-            return trajectory_rounds(trajectory, {**base, "adapter": adapter}, f"{source}!/{name}"), [], adapter
+            return rounds_from_trajectory(trajectory, base, f"{source}!/{name}")
     if any("/request-traces/request-" in name for name in names):
         rounds, warnings = bitfun_rounds(bundle, {**base, "adapter": "bitfun"}, source)
         return rounds, warnings, "bitfun"
@@ -832,6 +837,33 @@ def rounds_from_agent_bundle(bundle: zipfile.ZipFile, base: dict[str, Any], sour
         rounds, warnings = opencode_rounds(bundle, {**base, "adapter": "opencode"}, source)
         return rounds, warnings, "opencode"
     return [], [f"unsupported agent bundle: {source}"], "unknown"
+
+
+def read_agent_bundle(archive: Path | BinaryIO, base: dict[str, Any], source: str) -> tuple[list[dict[str, Any]], list[str], str]:
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            return rounds_from_agent_bundle(bundle, base, source)
+    except (zipfile.BadZipFile, zlib.error):
+        return [], [f"unreadable agent bundle: {source}"], "unknown"
+
+
+def rounds_from_trajectory(trajectory: Any, base: dict[str, Any], source: str) -> tuple[list[dict[str, Any]], list[str], str]:
+    if not isinstance(trajectory, dict):
+        return [], [f"invalid trajectory: {source}"], "unknown"
+    adapter = str(nested(trajectory, "agent", "name", default="harbor-generic") or "harbor-generic")
+    return trajectory_rounds(trajectory, {**base, "adapter": adapter}, source), [], adapter
+
+
+def trial_event_record(
+    base: dict[str, Any], source: str, rounds: Sequence[dict[str, Any]], warnings: list[str], adapter: str,
+) -> dict[str, Any]:
+    return {
+        **base,
+        "trial_root": source,
+        "adapter": adapter,
+        "round_coverage": ("partial" if warnings else "complete") if rounds else "absent",
+        "warnings": warnings,
+    }
 
 
 def trial_identity(result: dict[str, Any], fallback: str, job: str) -> dict[str, Any]:
@@ -846,29 +878,19 @@ def trial_identity(result: dict[str, Any], fallback: str, job: str) -> dict[str,
 
 
 def analyze_trial_directory(root: Path, job: str) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
-    result = load_json_path(root / "result.json", {})
+    result = load_json(root / "result.json", {})
     result = result if isinstance(result, dict) else {}
     fallback = root.name if not root.name.startswith("repeat-") else root.parent.parent.name
     base = trial_identity(result, fallback, job)
-    warnings: list[str] = []
     trajectory_path = root / "agent" / "trajectory.json"
+    archive = root / "agent.zip"
     if trajectory_path.is_file():
-        trajectory = load_json_path(trajectory_path, {})
-        adapter = str(nested(trajectory, "agent", "name", default="harbor-generic") or "harbor-generic")
-        rounds = trajectory_rounds(trajectory if isinstance(trajectory, dict) else {}, {**base, "adapter": adapter}, str(trajectory_path.resolve()))
-    elif (root / "agent.zip").is_file():
-        with zipfile.ZipFile(root / "agent.zip") as bundle:
-            rounds, warnings, adapter = rounds_from_agent_bundle(bundle, base, str((root / "agent.zip").resolve()))
+        rounds, warnings, adapter = rounds_from_trajectory(load_json(trajectory_path), base, str(trajectory_path.resolve()))
+    elif archive.is_file():
+        rounds, warnings, adapter = read_agent_bundle(archive, base, str(archive.resolve()))
     else:
-        rounds, adapter = [], "unknown"
-        warnings.append(f"trajectory evidence absent: {root}")
-    return {
-        **base,
-        "trial_root": str(root.resolve()),
-        "adapter": adapter,
-        "round_coverage": "complete" if rounds else "absent",
-        "warnings": warnings,
-    }, rounds, warnings
+        rounds, warnings, adapter = [], [f"trajectory evidence absent: {root}"], "unknown"
+    return trial_event_record(base, str(root.resolve()), rounds, warnings, adapter), rounds, warnings
 
 
 def directory_trial_roots(path: Path) -> list[Path]:
@@ -882,14 +904,15 @@ def directory_trial_roots(path: Path) -> list[Path]:
 
 def zip_trial_prefixes(bundle: zipfile.ZipFile) -> list[str]:
     names = set(bundle.namelist())
-    prefixes = []
+    agent_prefixes = set()
     for name in names:
-        if not name.endswith("result.json"):
-            continue
-        prefix = name[: -len("result.json")]
-        if f"{prefix}agent.zip" in names or any(candidate.startswith(f"{prefix}agent/") for candidate in names):
-            prefixes.append(prefix)
-    return sorted(set(prefixes))
+        parts = name.split("/")
+        for index, part in enumerate(parts):
+            is_file = index == len(parts) - 1
+            if (part == "agent" and not is_file) or (part == "agent.zip" and is_file):
+                prefix = "/".join(parts[:index]) + "/" if index else ""
+                agent_prefixes.add(prefix)
+    return sorted(prefix for prefix in agent_prefixes if prefix + "result.json" in names)
 
 
 def analyze_zip_input(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
@@ -903,40 +926,37 @@ def analyze_zip_input(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, 
             raise ValueError(f"no trial result/agent pairs found in zip: {path}")
         names = set(outer.namelist())
         for prefix in prefixes:
-            result = load_json_bytes(outer.read(f"{prefix}result.json"), {})
-            result = result if isinstance(result, dict) else {}
+            result_name = f"{prefix}result.json"
+            try:
+                result = load_json_bytes(outer.read(result_name))
+            except (zipfile.BadZipFile, zlib.error):
+                result = None
             parts = [part for part in prefix.rstrip("/").split("/") if part and not part.startswith("repeat-")]
             fallback = parts[-1] if parts else "unknown"
-            base = trial_identity(result, fallback, job)
-            trial_warnings: list[str] = []
+            base = trial_identity(result if isinstance(result, dict) else {}, fallback, job)
             trajectory_name = f"{prefix}agent/trajectory.json"
-            if trajectory_name in names:
-                trajectory = load_json_bytes(outer.read(trajectory_name), {})
-                adapter = str(nested(trajectory, "agent", "name", default="harbor-generic") or "harbor-generic")
-                trial_rounds = trajectory_rounds(
-                    trajectory if isinstance(trajectory, dict) else {},
-                    {**base, "adapter": adapter},
-                    f"{path.resolve()}!/{trajectory_name}",
-                )
-            else:
-                member = f"{prefix}agent.zip"
-                # Python 3.10's zipfile expects a concrete file object exposing
-                # ``seekable``; SpooledTemporaryFile does not provide it there.
-                with tempfile.TemporaryFile(mode="w+b") as temporary:
-                    with outer.open(member) as source_handle:
-                        shutil.copyfileobj(source_handle, temporary)
-                    temporary.seek(0)
-                    with zipfile.ZipFile(temporary) as agent_bundle:
-                        trial_rounds, trial_warnings, adapter = rounds_from_agent_bundle(
-                            agent_bundle, base, f"{path.resolve()}!/{member}"
+            member = trajectory_name if trajectory_name in names else f"{prefix}agent.zip"
+            source = f"{path}!/{member}"
+            try:
+                if member == trajectory_name:
+                    trial_rounds, trial_warnings, adapter = rounds_from_trajectory(
+                        load_json_bytes(outer.read(member)), base, source,
+                    )
+                elif member in names:
+                    # Python 3.10 requires a concrete, seekable nested archive.
+                    with tempfile.TemporaryFile(mode="w+b") as temporary, outer.open(member) as handle:
+                        shutil.copyfileobj(handle, temporary)
+                        temporary.seek(0)
+                        trial_rounds, trial_warnings, adapter = read_agent_bundle(
+                            temporary, base, source,
                         )
-            trials.append({
-                **base,
-                "trial_root": f"{path.resolve()}!/{prefix}",
-                "adapter": adapter,
-                "round_coverage": "complete" if trial_rounds else "absent",
-                "warnings": trial_warnings,
-            })
+                else:
+                    trial_rounds, trial_warnings, adapter = [], [f"trajectory evidence absent: {path}!/{prefix}"], "unknown"
+            except (zipfile.BadZipFile, zlib.error):
+                trial_rounds, trial_warnings, adapter = [], [f"unreadable trajectory evidence: {source}"], "unknown"
+            if not isinstance(result, dict):
+                trial_warnings.append(f"invalid trial result: {path}!/{result_name}")
+            trials.append(trial_event_record(base, f"{path}!/{prefix}", trial_rounds, trial_warnings, adapter))
             rounds.extend(trial_rounds)
             warnings.extend(trial_warnings)
     return trials, rounds, warnings
@@ -965,35 +985,6 @@ def analyze_input(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]
     return trials, rounds, warnings
 
 
-def atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
-
-
-def write_json(path: Path, value: Any) -> None:
-    atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-
-
-def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
-    atomic_write(path, "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows))
-
-
-def write_csv(path: Path, rows: Sequence[dict[str, Any]], fields: Sequence[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    with temporary.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({
-                key: json.dumps(value, ensure_ascii=False, sort_keys=True) if isinstance(value, (dict, list)) else value
-                for key, value in row.items()
-            })
-    temporary.replace(path)
-
-
 def output_inside_directory_input(output: Path, inputs: Sequence[Path]) -> bool:
     return any(path.is_dir() and (output == path or path in output.parents) for path in inputs)
 
@@ -1004,6 +995,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     output_level = getattr(args, "output_level", "compact")
     if output_inside_directory_input(output, inputs):
         raise ValueError("output directory must not be inside a directory input")
+    existing_layout = packed_layout(output)
+    if (existing_layout and output_level == "full") or ((output / MANIFEST_NAME).is_file() and output_level == "compact"):
+        raise ValueError("normalized output already uses another layout; choose a different output directory")
     trials: list[dict[str, Any]] = []
     internal_rounds: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -1054,13 +1048,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     }
     write_json(output / "summary.json", summary_payload)
     if output_level == "compact":
-        packed_rows = [{"record_type": "manifest", "data": manifest}]
-        packed_rows.extend({"record_type": "trial", **row} for row in trials)
-        packed_rows.extend({"record_type": "round", **row} for row in rounds)
-        packed_rows.extend({"record_type": "tool_call", **row} for row in calls)
-        write_jsonl(output / "trajectory-events.jsonl", packed_rows)
+        write_jsonl(output / PACKED_NAME, pack_events(manifest, trials, rounds, calls))
     else:
-        write_json(output / "manifest.json", manifest)
+        write_json(output / MANIFEST_NAME, manifest)
         write_jsonl(output / "trials.jsonl", trials)
         write_jsonl(output / "rounds.jsonl", rounds)
         write_jsonl(output / "tool-calls.jsonl", calls)

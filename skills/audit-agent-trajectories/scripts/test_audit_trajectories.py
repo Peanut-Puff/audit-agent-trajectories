@@ -7,7 +7,9 @@ import importlib.util
 import json
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -18,6 +20,50 @@ SPEC = importlib.util.spec_from_file_location("audit_trajectories", SCRIPT)
 assert SPEC and SPEC.loader
 audit = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(audit)
+
+from artifact_io import atomic_write, write_jsonl
+
+
+class ArtifactWritingTests(unittest.TestCase):
+    def test_failed_jsonl_stream_keeps_existing_file_and_cleans_staging(self) -> None:
+        def incomplete_rows():
+            yield {"row": 1}
+            raise RuntimeError("producer stopped")
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "facts.jsonl"
+            path.write_text("previous facts", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "producer stopped"):
+                write_jsonl(path, incomplete_rows())
+            self.assertEqual(path.read_text(encoding="utf-8"), "previous facts")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_concurrent_creation_preserves_one_complete_manual_report(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "report.md"
+            barrier = threading.Barrier(2, timeout=5)
+
+            def publish(text):
+                barrier.wait()
+                atomic_write(path, text, create_only=True)
+
+            reports = ("first\n" * 4096, "second\n" * 4096)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                list(executor.map(publish, reports))
+            self.assertIn(path.read_text(encoding="utf-8"), reports)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_generated_write_replaces_link_without_touching_raw_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            raw = Path(temp) / "raw.json"
+            output = Path(temp) / "out" / "facts.json"
+            raw.write_text("evidence", encoding="utf-8")
+            output.parent.mkdir()
+            output.symlink_to(raw)
+            atomic_write(output, "facts")
+            self.assertEqual(raw.read_text(encoding="utf-8"), "evidence")
+            self.assertEqual(output.read_text(encoding="utf-8"), "facts")
+            self.assertFalse(output.is_symlink())
 
 
 def dump(path: Path, value: object) -> None:
@@ -132,7 +178,7 @@ class AuditTrajectoriesTests(unittest.TestCase):
 
         self.assertEqual(profile["externalAgent"], "audit-agent-trajectories")
         self.assertEqual(profile["schemaVersion"], "aeo-analysis-methodology-profile/1.0")
-        self.assertEqual(profile["methodologyVersion"], "2.10.0")
+        self.assertEqual(profile["methodologyVersion"], audit.METHODOLOGY_VERSION)
         self.assertEqual(profile["requestSchemaVersion"], "aeo-audit-agent-input/1.0")
         self.assertEqual(profile["responseLanguage"], "zh-CN")
         self.assertIn("job_attribution_summary", profile["supportedTaskTypes"])
@@ -187,6 +233,46 @@ class AuditTrajectoriesTests(unittest.TestCase):
             self.assertIsNone(missing_record["tokens"]["total_tokens_excluding_cache"])
             self.assertEqual(missing_record["tokens"]["status"], "missing")
             self.assertEqual(missing_record["coverage"]["tokens"], "absent")
+
+    def test_stream_uses_last_cumulative_result_and_falls_back_per_missing_field(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            job = Path(temp) / "job"
+            trial = make_trial(job, "partial")
+            path = trial / "agent" / "raw-stream.jsonl"
+            write_jsonl(path, [
+                {"type": "result", "modelUsage": {"model": {"inputTokens": 500, "outputTokens": 400}}},
+                {"type": "result", "modelUsage": {"model": {"inputTokens": 25, "outputTokens": "Infinity"}}},
+            ])
+            record, _ = audit.extract_trial(trial, job)
+            self.assertEqual(record["tokens"]["input_tokens"], 25)
+            self.assertEqual(record["tokens"]["output_tokens"], 10)
+            self.assertEqual(record["tokens"]["cache_read_tokens"], 80)
+            self.assertIsNone(record["tokens"]["cost_usd"])
+            self.assertEqual(record["tokens"]["status"], "partial")
+            self.assertEqual(record["tokens"]["stream_result_segments"], 2)
+            self.assertTrue(record["provenance"]["tokens"]["output_tokens"]["source_path"].endswith("/result.json"))
+
+    def test_missing_request_counts_do_not_prove_complete_usage(self) -> None:
+        _, coverage, _ = audit.result_token_ledger({"agent_result": {
+            "n_input_tokens": 7, "n_output_tokens": 2, "metadata": {"aeo_model_usage": {}},
+        }})
+        self.assertEqual(coverage["status"], "partial")
+        self.assertIsNone(coverage["request_count"])
+        self.assertIsNone(coverage["covered_request_count"])
+
+    def test_inconsistent_timestamps_are_missing_without_faulting_trial(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            job = Path(temp) / "job"
+            trial = make_trial(job, "timestamps")
+            path = trial / "result.json"
+            result = json.loads(path.read_text())
+            result.update(started_at="2026-12-09T10:00:00", finished_at="2026-12-09T10:01:00Z")
+            dump(path, result)
+            record, _ = audit.extract_trial(trial, job)
+            self.assertIsNone(record["latency"]["duration_sec"])
+            self.assertIsNone(record["latency"]["time_to_first_mutation_sec"])
+            self.assertIsNone(audit.seconds_between("2026-12-09T12:00:00Z", "2026-12-09T10:00:00Z"))
+            self.assertEqual(audit.seconds_between("2026-12-09T12:00:00+02:00", "2026-12-09T10:01:00Z"), 60)
 
     def test_result_token_ledger_aggregates_step_results_and_coverage(self) -> None:
         def context(input_tokens: int, output_tokens: int, requests: int) -> dict:
@@ -294,7 +380,7 @@ class AuditTrajectoriesTests(unittest.TestCase):
             self.assertIn("evaluation_artifact_mutation_candidate", candidate_types)
             access_results = {row["details"].get("access_result") for row in candidates if row["candidate_type"] == "external_access_candidate"}
             self.assertEqual(access_results, {"failure", "success"})
-            self.assertTrue(all(row["methodology_version"] == "2.10.0" for row in candidates))
+            self.assertTrue(all(row["methodology_version"] == audit.METHODOLOGY_VERSION for row in candidates))
             self.assertNotIn("top-secret-token", rendered)
             self.assertNotIn("another-secret", rendered)
             self.assertNotIn("user:password", rendered)
@@ -359,8 +445,8 @@ class AuditTrajectoriesTests(unittest.TestCase):
             args = argparse.Namespace(inputs=[job], output=output, mode="job", depth="standard", focus="all")
             audit.run(args)
             manifest = json.loads((output / "generated" / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["methodology_version"], "2.10.0")
-            self.assertEqual(manifest["rule_version"], "trajectory-audit-v2")
+            self.assertEqual(manifest["methodology_version"], audit.METHODOLOGY_VERSION)
+            self.assertEqual(manifest["rule_version"], audit.RULE_VERSION)
             report = output / "report.md"
             findings = output / "adjudicated" / "findings.jsonl"
             report.write_text("human report\n", encoding="utf-8")

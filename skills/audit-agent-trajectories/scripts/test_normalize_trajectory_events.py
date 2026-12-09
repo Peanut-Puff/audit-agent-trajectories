@@ -21,6 +21,8 @@ normalize = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = normalize
 SPEC.loader.exec_module(normalize)
 
+from trajectory_events import load_normalized
+
 
 def dump(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -198,6 +200,61 @@ class NormalizeTrajectoryEventsTests(unittest.TestCase):
         with tempfile.TemporaryFile(mode="w+b") as temporary:
             self.assertTrue(hasattr(temporary, "seekable"))
             self.assertTrue(temporary.seekable())
+
+    def test_case_log_zip_retains_trials_with_unreadable_or_missing_agent_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            archive = base / "run-case-logs.zip"
+            with zipfile.ZipFile(archive, "w") as outer:
+                for name in ("broken", "good", "missing"):
+                    outer.writestr(f"{name}/result.json", json.dumps(result_payload(name)))
+                outer.writestr("broken/agent.zip", b"not a zip")
+                outer.writestr("good/agent.zip", bitfun_agent_zip())
+                outer.writestr("missing/agent/stdout.log", "irrelevant")
+            original = archive.read_bytes()
+            output = base / "normalized"
+            summary = normalize.run(argparse.Namespace(inputs=[archive], output=output, output_level="compact"))
+            self.assertEqual((summary["trials"], summary["rounds"], summary["warnings"]), (3, 2, 2))
+            rows = [json.loads(line) for line in (output / "trajectory-events.jsonl").read_text().splitlines()]
+            self.assertEqual({r["trial"]: r["round_coverage"] for r in rows if r["record_type"] == "trial"},
+                             {"broken": "absent", "good": "complete", "missing": "absent"})
+            self.assertEqual(archive.read_bytes(), original)
+
+    def test_normalized_layout_changes_require_another_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            archive = base / "run-case-logs.zip"
+            with zipfile.ZipFile(archive, "w") as outer:
+                outer.writestr("trial/result.json", json.dumps(result_payload("trial")))
+                outer.writestr("trial/agent.zip", bitfun_agent_zip())
+            outputs = []
+            for layout in ("compact", "full"):
+                output = base / layout
+                args = argparse.Namespace(inputs=[archive], output=output, output_level=layout)
+                normalize.run(args)
+                manifest, rounds, calls = load_normalized(output)
+                outputs.append((rounds, calls))
+                args.output_level = "full" if layout == "compact" else "compact"
+                with self.assertRaisesRegex(ValueError, "another layout"):
+                    normalize.run(args)
+                self.assertEqual(load_normalized(output), (manifest, rounds, calls))
+            self.assertEqual(*outputs)
+            (base / "compact" / "manifest.json").write_bytes((base / "full" / "manifest.json").read_bytes())
+            with self.assertRaisesRegex(ValueError, "mixed normalized event layouts"):
+                load_normalized(base / "compact")
+
+    def test_finalizing_rounds_is_repeatable_and_rejects_invalid_usage(self) -> None:
+        trajectory = {"rounds": [{"round_id": "model", "usage": {"input": -1, "promptTokenCount": 0, "output": float("inf")}}],
+                      "steps": [{"round_id": "model", "source": "agent",
+                                 "tool_calls": [{"name": "ExecCommand", "arguments": {"cmd": "pytest"}}]}]}
+        internal = normalize.trajectory_rounds(trajectory, {"trial_key": "job/trial"}, "synthetic")
+        rounds, calls = normalize.finalize_records(internal)
+        self.assertEqual(normalize.finalize_records(internal), (rounds, calls))
+        self.assertEqual(rounds[0]["input_tokens"], 0)
+        self.assertIsNone(rounds[0]["output_tokens"])
+        self.assertEqual(rounds[0]["operation_tag_counts"], {"verification": 1})
+        self.assertEqual(calls[0]["operation_tags"], ["verification"])
+        self.assertNotIn("pytest", json.dumps([rounds, calls]))
 
     def test_normalized_trajectory_and_subagent_are_supported(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

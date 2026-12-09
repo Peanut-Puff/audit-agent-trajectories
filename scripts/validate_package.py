@@ -45,6 +45,8 @@ def main() -> int:
         SKILL / "references" / "methodology-index.md",
         SKILL / "references" / "adapters" / "aeo-runtime-prompt.md",
         SKILL / "runtime" / "aeo-profile.json",
+        SKILL / "scripts" / "artifact_io.py",
+        SKILL / "scripts" / "trajectory_events.py",
         SKILL / "scripts" / "audit_trajectories.py",
         SKILL / "scripts" / "normalize_trajectory_events.py",
         SKILL / "scripts" / "classify_round_actions.py",
@@ -96,6 +98,10 @@ def main() -> int:
         compile(script_text, str(SKILL / "scripts" / "audit_trajectories.py"), "exec")
         for script in additional_scripts:
             compile(script.read_text(encoding="utf-8"), str(script), "exec")
+        for name in ("artifact_io.py", "trajectory_events.py"):
+            module = SKILL / "scripts" / name
+            if module.is_file():
+                compile(module.read_text(encoding="utf-8"), str(module), "exec")
         renderer = SKILL / "scripts" / "render_audit_html.py"
         compile(renderer.read_text(encoding="utf-8"), str(renderer), "exec")
         test_scripts = [

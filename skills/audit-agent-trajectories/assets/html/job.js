@@ -83,7 +83,25 @@
     content.innerHTML=overview()+pairSection()+(focusResources?resources()+coverage():coverage()+resources())+trialTable();
     updateStatistics();
   }
-  try{workerUrl=URL.createObjectURL(new Blob([`onmessage=e=>postMessage((${jobStatistics.toString()})(e.data));`],{type:"text/javascript"}));worker=new Worker(workerUrl);worker.onmessage=e=>paintStatistics(e.data);worker.onerror=()=>{worker.terminate();worker=null;const host=document.getElementById("pair-statistics");if(host)host.textContent="配对区间暂不可用，仍可查看每个 pair 的原始值与排除原因。";};}catch{worker=null;}
+  let pendingStatistics = null;
+  function paintDescriptiveStatistics(message) {
+    setTimeout(() => paintStatistics(jobStatistics({...message, samples: 0})), 0);
+  }
+  try {
+    workerUrl = URL.createObjectURL(new Blob(
+      [`onmessage=e=>postMessage((${jobStatistics.toString()})(e.data));`],
+      {type: "text/javascript"}
+    ));
+    worker = new Worker(workerUrl);
+    worker.onmessage = event => paintStatistics(event.data);
+    worker.onerror = () => {
+      worker.terminate();
+      worker = null;
+      if (pendingStatistics) paintDescriptiveStatistics(pendingStatistics);
+    };
+  } catch {
+    worker = null;
+  }
   function updateStatistics(){
     const version=++statsVersion;if(!D.pairs.length)return;
     const eligible=currentPairs.filter(p=>["strict","conditional"].includes(p.grade));
@@ -93,7 +111,9 @@
       series.push({label,unit:label==="模型轮次"?"轮":label==="完成耗时"?"秒":"token",denominator:eligible.length,values:metricRows.filter(r=>r.m?.n_available===1).map(r=>({task:r.task,value:r.m.delta,left:r.m.left,right:r.m.right})),excluded:metricRows.flatMap(r=>r.m?.exclusions||[])});
     }
     const message={version,series,seed:D.bootstrap.seed,samples:D.bootstrap.samples};
-    if(worker)worker.postMessage(message);else setTimeout(()=>paintStatistics({version,results:series.map(s=>({label:s.label,unit:s.unit,leftMedian:median(s.values.map(v=>v.left).filter(finite)),rightMedian:median(s.values.map(v=>v.right).filter(finite)),ratio:median(s.values.filter(v=>finite(v.left)&&finite(v.right)&&v.left!==0).map(v=>v.right/v.left)),n:s.values.length,denominator:s.denominator,estimate:s.mean?(s.values.length?s.values.reduce((n,r)=>n+r.value,0)/s.values.length:null):median(s.values.map(r=>r.value)),interval:null,tasks:new Set(s.values.map(v=>v.task)).size,excluded:s.excluded}))}),0);
+    pendingStatistics = message;
+    if (worker) worker.postMessage(message);
+    else paintDescriptiveStatistics(message);
   }
   function paintStatistics(result){
     if(result.version!==statsVersion)return;

@@ -5,66 +5,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 
-SCRIPT_VERSION = "1.0.0"
-INPUT_SCHEMA_VERSION = "trajectory-events/1"
+sys.dont_write_bytecode = True
+from artifact_io import write_json, write_jsonl
+from trajectory_events import SCHEMA_VERSION as INPUT_SCHEMA_VERSION, load_normalized
+
+
+SCRIPT_VERSION = "1.0.1"
 SCHEMA_VERSION = "round-actions/1"
-METHODOLOGY_VERSION = "2.10.0"
+METHODOLOGY_VERSION = "2.10.1"
 RULE_VERSION = "round-action-classification/1.0"
-
-
-def load_json(path: Path, default: Any = None) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return default
-
-
-def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows = []
-    try:
-        with path.open(encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle, 1):
-                if not line.strip():
-                    continue
-                try:
-                    value = json.loads(line)
-                except json.JSONDecodeError as error:
-                    raise ValueError(f"invalid JSONL at {path}:{line_number}: {error}") from error
-                if not isinstance(value, dict):
-                    raise ValueError(f"expected object at {path}:{line_number}")
-                rows.append(value)
-    except OSError as error:
-        raise ValueError(f"cannot read {path}: {error}") from error
-    return rows
-
-
-def load_normalized(source: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    packed = source / "trajectory-events.jsonl"
-    if packed.is_file():
-        records = load_jsonl(packed)
-        manifest_row = next((row for row in records if row.get("record_type") == "manifest"), None)
-        manifest = manifest_row.get("data") if isinstance(manifest_row, dict) else None
-        rounds = [
-            {key: value for key, value in row.items() if key != "record_type"}
-            for row in records if row.get("record_type") == "round"
-        ]
-        calls = [
-            {key: value for key, value in row.items() if key != "record_type"}
-            for row in records if row.get("record_type") == "tool_call"
-        ]
-    else:
-        manifest = load_json(source / "manifest.json", {})
-        rounds = load_jsonl(source / "rounds.jsonl")
-        calls = load_jsonl(source / "tool-calls.jsonl")
-    if not isinstance(manifest, dict) or manifest.get("schema_version") != INPUT_SCHEMA_VERSION:
-        raise ValueError(f"expected {INPUT_SCHEMA_VERSION} normalized events under {source}")
-    return manifest, rounds, calls
 
 
 def classify(tags: set[str], has_calls: bool) -> str:
@@ -127,21 +83,6 @@ def action_views(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "actions": dict(sorted(detailed.items())),
         }
     return views
-
-
-def atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
-
-
-def write_json(path: Path, value: Any) -> None:
-    atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-
-
-def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
-    atomic_write(path, "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows))
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:

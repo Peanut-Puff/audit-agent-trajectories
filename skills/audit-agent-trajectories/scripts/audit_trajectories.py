@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import math
@@ -18,10 +17,14 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 
-SCRIPT_VERSION = "1.2.0"
+sys.dont_write_bytecode = True
+from artifact_io import atomic_write, load_json, write_csv, write_json, write_jsonl
+
+
+SCRIPT_VERSION = "1.2.1"
 SCHEMA_VERSION = 1
-METHODOLOGY_VERSION = "2.10.0"
-RULE_VERSION = "trajectory-audit-v2"
+METHODOLOGY_VERSION = "2.10.1"
+RULE_VERSION = "trajectory-audit-v3"
 BOOTSTRAP_SEED = 20260918
 BOOTSTRAP_SAMPLES = 10_000
 HASH_LIMIT = 64 * 1024 * 1024
@@ -88,13 +91,6 @@ SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 URL_CREDENTIAL_RE = re.compile(r"(?i)(https?://)([^/@\s:]+):([^/@\s]+)@")
 
 
-def load_json(path: Path, default: Any = None) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return default
-
-
 def nested(data: Any, *keys: str, default: Any = None) -> Any:
     current = data
     for key in keys:
@@ -105,11 +101,15 @@ def nested(data: Any, *keys: str, default: Any = None) -> Any:
 
 
 def number(value: Any) -> int | float | None:
+    if type(value) is int:
+        return value
     if isinstance(value, bool) or value is None or value == "":
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(parsed):
         return None
     return int(parsed) if parsed.is_integer() else parsed
 
@@ -128,10 +128,11 @@ def parse_time(value: Any) -> datetime | None:
 
 
 def seconds_between(start: Any, finish: Any) -> float | None:
-    left, right = parse_time(start), parse_time(finish)
-    if not left or not right:
+    left = start if isinstance(start, datetime) else parse_time(start)
+    right = finish if isinstance(finish, datetime) else parse_time(finish)
+    if left is None or right is None or (left.utcoffset() is None) != (right.utcoffset() is None):
         return None
-    return round((right - left).total_seconds(), 6)
+    return round((right - left).total_seconds(), 6) if right >= left else None
 
 
 def sha256(path: Path) -> str:
@@ -285,7 +286,8 @@ def final_stream_model_usage(root: Path) -> tuple[dict[str, Any] | None, Path | 
     for path in candidates:
         if not path.is_file():
             continue
-        results: list[dict[str, Any]] = []
+        last_result: dict[str, Any] = {}
+        count = 0
         try:
             with path.open("r", encoding="utf-8", errors="replace") as handle:
                 for line in handle:
@@ -294,19 +296,24 @@ def final_stream_model_usage(root: Path) -> tuple[dict[str, Any] | None, Path | 
                     except json.JSONDecodeError:
                         continue
                     if isinstance(item, dict) and item.get("type") == "result":
-                        results.append(item)
+                        last_result = item
+                        count += 1
         except OSError:
             continue
-        if results:
-            usage = results[-1].get("modelUsage")
-            if isinstance(usage, dict) and usage:
-                return usage, path, len(results)
+        usage = last_result.get("modelUsage")
+        if isinstance(usage, dict) and usage:
+            return usage, path, count
     return None, None, 0
 
 
 def nonnegative_number(value: Any) -> int | float | None:
     parsed = number(value)
     return parsed if parsed is not None and parsed >= 0 else None
+
+
+def usage_total(entries: Sequence[dict[str, Any]], field: str) -> int | float | None:
+    values = [value for entry in entries if (value := nonnegative_number(entry.get(field))) is not None]
+    return sum(values) if values else None
 
 
 def result_token_ledger(result: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
@@ -323,16 +330,12 @@ def result_token_ledger(result: dict[str, Any]) -> tuple[dict[str, Any], dict[st
             and isinstance((candidate := step.get("agent_result")), dict)
         )
 
-    def summed(key: str) -> int | float | None:
-        values = [value for item in contexts if (value := nonnegative_number(item.get(key))) is not None]
-        return sum(values) if values else None
-
     values = {
-        "input_tokens": summed("n_input_tokens"),
-        "output_tokens": summed("n_output_tokens"),
-        "cache_read_tokens": summed("n_cache_tokens"),
-        "cache_creation_tokens": summed("n_cache_creation_tokens"),
-        "cost_usd": summed("cost_usd"),
+        "input_tokens": usage_total(contexts, "n_input_tokens"),
+        "output_tokens": usage_total(contexts, "n_output_tokens"),
+        "cache_read_tokens": usage_total(contexts, "n_cache_tokens"),
+        "cache_creation_tokens": usage_total(contexts, "n_cache_creation_tokens"),
+        "cost_usd": usage_total(contexts, "cost_usd"),
     }
     evidences = []
     for context in contexts:
@@ -357,36 +360,27 @@ def result_token_ledger(result: dict[str, Any]) -> tuple[dict[str, Any], dict[st
         if not confirmed_zero:
             values = {key: None for key in values}
 
-    complete = bool(contexts) and len(evidences) == len(contexts) and all(
+    complete = bool(contexts) and all(
         isinstance(item, dict)
         and item.get("inputTokensComplete", True) is True
         and item.get("outputTokensComplete", True) is True
         and item.get("collectionComplete", True) is True
-        and nonnegative_number(item.get("requestCount"))
-        == nonnegative_number(item.get("coveredRequestCount"))
-        for item in evidences
+        and (requests := nonnegative_number(item.get("requestCount"))) is not None
+        and requests == nonnegative_number(item.get("coveredRequestCount"))
+        and nonnegative_number(context.get("n_input_tokens")) is not None
+        and nonnegative_number(context.get("n_output_tokens")) is not None
+        for context, item in zip(contexts, evidences)
     )
     observed = values["input_tokens"] is not None and values["output_tokens"] is not None
     status = "complete" if complete and observed else ("partial" if observed else "missing")
-    request_count = sum(
-        nonnegative_number(item.get("requestCount")) or 0
-        for item in evidences if isinstance(item, dict)
-    ) if evidences else None
-    covered_request_count = sum(
-        nonnegative_number(item.get("coveredRequestCount")) or 0
-        for item in evidences if isinstance(item, dict)
-    ) if evidences else None
-    excluded_request_count = sum(
-        nonnegative_number(item.get("excludedRequestCount")) or 0
-        for item in evidences if isinstance(item, dict)
-    ) if evidences else None
+    evidence_rows = [item for item in evidences if item is not None]
     coverage = {
         "status": status,
         "context_count": len(contexts),
         "evidence_count": sum(isinstance(item, dict) for item in evidences),
-        "request_count": request_count,
-        "covered_request_count": covered_request_count,
-        "excluded_request_count": excluded_request_count,
+        "request_count": usage_total(evidence_rows, "requestCount"),
+        "covered_request_count": usage_total(evidence_rows, "coveredRequestCount"),
+        "excluded_request_count": usage_total(evidence_rows, "excludedRequestCount"),
         "confirmed_zero": confirmed_zero,
     }
     warnings = []
@@ -409,54 +403,56 @@ def extract_tokens(root: Path, result: dict[str, Any], trajectory: dict[str, Any
         warnings.extend(result_warnings)
 
     stream_values: dict[str, int | float | None] = {}
+    stream_complete = False
     if model_usage:
         entries = [item for item in model_usage.values() if isinstance(item, dict)]
         stream_values = {
-            "input_tokens": sum(number(item.get("inputTokens")) or 0 for item in entries),
-            "output_tokens": sum(number(item.get("outputTokens")) or 0 for item in entries),
-            "cache_read_tokens": sum(number(item.get("cacheReadInputTokens")) or 0 for item in entries),
-            "cache_creation_tokens": sum(number(item.get("cacheCreationInputTokens")) or 0 for item in entries),
-            "cost_usd": sum(number(item.get("costUSD")) or 0 for item in entries),
+            "input_tokens": usage_total(entries, "inputTokens"),
+            "output_tokens": usage_total(entries, "outputTokens"),
+            "cache_read_tokens": usage_total(entries, "cacheReadInputTokens"),
+            "cache_creation_tokens": usage_total(entries, "cacheCreationInputTokens"),
+            "cost_usd": usage_total(entries, "costUSD"),
         }
+        stream_complete = bool(entries) and len(entries) == len(model_usage) and all(
+            nonnegative_number(entry.get(key)) is not None
+            for entry in entries for key in ("inputTokens", "outputTokens")
+        )
 
     bitfun_stats_path = root / "agent" / "bitfun" / "token_usage" / "model_stats.json"
     bitfun_stats = load_json(bitfun_stats_path, {}) or {}
     stat_entries = [item for item in bitfun_stats.values() if isinstance(item, dict)] if isinstance(bitfun_stats, dict) else []
     bitfun_values = {
-        "input_tokens": sum(number(item.get("total_input")) or 0 for item in stat_entries) if stat_entries else None,
-        "output_tokens": sum(number(item.get("total_output")) or 0 for item in stat_entries) if stat_entries else None,
-        "cache_read_tokens": sum(number(item.get("total_cached")) or 0 for item in stat_entries) if stat_entries else None,
-        "cache_creation_tokens": sum(number(item.get("total_cache_write")) or 0 for item in stat_entries) if stat_entries else None,
-        "request_count": sum(number(item.get("request_count")) or 0 for item in stat_entries) if stat_entries else None,
-        "session_count": sum(number(item.get("session_count")) or 0 for item in stat_entries) if stat_entries else None,
+        "input_tokens": usage_total(stat_entries, "total_input"),
+        "output_tokens": usage_total(stat_entries, "total_output"),
+        "cache_read_tokens": usage_total(stat_entries, "total_cached"),
+        "cache_creation_tokens": usage_total(stat_entries, "total_cache_write"),
+        "request_count": usage_total(stat_entries, "request_count"),
+        "session_count": usage_total(stat_entries, "session_count"),
     }
     trajectory_values = {
-        "input_tokens": number(final_metrics.get("total_prompt_tokens")),
-        "output_tokens": number(final_metrics.get("total_completion_tokens")),
-        "cache_read_tokens": number(final_metrics.get("total_cached_tokens")),
-        "cache_creation_tokens": number(final_metrics.get("total_cache_creation_tokens")),
+        "input_tokens": nonnegative_number(final_metrics.get("total_prompt_tokens")),
+        "output_tokens": nonnegative_number(final_metrics.get("total_completion_tokens")),
+        "cache_read_tokens": nonnegative_number(final_metrics.get("total_cached_tokens")),
+        "cache_creation_tokens": nonnegative_number(final_metrics.get("total_cache_creation_tokens")),
     }
 
-    if model_usage:
-        primary, primary_path, primary_field = stream_values, stream_path, "last result.modelUsage"
-    else:
-        primary, primary_path, primary_field = (
-            result_values,
-            root / "result.json",
-            "agent_result+step_results[].agent_result",
-        )
-
     values: dict[str, Any] = {}
+    ledgers = (
+        (stream_values, stream_path, "last result.modelUsage.", "complete"),
+        (result_values, root / "result.json", "agent_result+step_results[].agent_result.",
+         "fallback" if model_usage else "complete"),
+        (bitfun_values, bitfun_stats_path, "", "fallback"),
+        (trajectory_values, root / "agent" / "trajectory.json", "final_metrics.", "fallback"),
+    )
     for field in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "cost_usd"):
-        value = first_value(primary.get(field), bitfun_values.get(field), trajectory_values.get(field))
-        values[field] = value
-        if primary.get(field) is not None:
-            prov[field] = provenance(primary_path, f"{primary_field}.{field}", adapter, "complete")
-        elif bitfun_values.get(field) is not None:
-            prov[field] = provenance(bitfun_stats_path, field, adapter, "fallback", "corroborated")
-        elif trajectory_values.get(field) is not None:
-            prov[field] = provenance(root / "agent" / "trajectory.json", f"final_metrics.{field}", adapter, "fallback", "corroborated")
+        for ledger, path, prefix, status in ledgers:
+            if (value := ledger.get(field)) is not None:
+                values[field] = value
+                prov[field] = provenance(path, prefix + field, adapter, status,
+                                         "direct" if status == "complete" else "corroborated")
+                break
         else:
+            values[field] = None
             prov[field] = provenance(None, field, adapter, "missing", "unknown")
 
     if values["input_tokens"] is not None and values["output_tokens"] is not None:
@@ -468,20 +464,15 @@ def extract_tokens(root: Path, result: dict[str, Any], trajectory: dict[str, Any
     )
     values["session_count"] = bitfun_values.get("session_count")
     values["stream_result_segments"] = stream_segments or None
-    if model_usage and values["input_tokens"] is not None and values["output_tokens"] is not None:
+    if stream_complete or (not model_usage and result_coverage["status"] == "complete"):
         token_status = "complete"
-    elif (
-        primary is result_values
-        and result_coverage["status"] != "missing"
-        and result_values["input_tokens"] is not None
-        and result_values["output_tokens"] is not None
-    ):
-        token_status = result_coverage["status"]
-    elif values["input_tokens"] is not None and values["output_tokens"] is not None:
+    elif any(values[field] is not None for field in ("input_tokens", "output_tokens")):
         token_status = "partial"
     else:
         token_status = "missing"
     values["status"] = token_status
+    if model_usage and not stream_complete:
+        warnings.append("last result.modelUsage has incomplete input/output coverage")
     if model_usage:
         authoritative_source = "raw_stream"
     elif result_coverage["status"] != "missing":
@@ -632,17 +623,21 @@ def extract_trial(root: Path, job_root: Path) -> tuple[dict[str, Any], list[dict
     trajectory_path = root / "agent" / "trajectory.json"
     reward_path = root / "verifier" / "reward.json"
     ctrf_path = root / "verifier" / "ctrf.json"
-    result = load_json(result_path, {}) or {}
-    config = load_json(config_path, {}) or {}
-    trajectory = load_json(trajectory_path, {}) or {}
-    ctrf = load_json(ctrf_path, {}) or {}
+    result = load_json(result_path, {})
+    result = result if isinstance(result, dict) else {}
+    config = load_json(config_path, {})
+    config = config if isinstance(config, dict) else {}
+    trajectory = load_json(trajectory_path, {})
+    trajectory = trajectory if isinstance(trajectory, dict) else {}
+    ctrf = load_json(ctrf_path)
     adapter = detect_adapter(root, config, trajectory)
     job_alias = job_root.name
     trial_name = str(first_value(result.get("trial_name"), root.name))
     trial_key = f"{job_alias}/{trial_name}"
     candidates: list[dict[str, Any]] = []
 
-    steps = trajectory.get("steps") if isinstance(trajectory.get("steps"), list) else []
+    raw_steps = trajectory.get("steps")
+    steps = [step for step in raw_steps if isinstance(step, dict)] if isinstance(raw_steps, list) else []
     events = list(tool_events(steps))
     mutation_events = [event for event in events if is_mutation(event)]
     validation_events = [event for event in events if event["command"] and VALIDATION_RE.search(event["command"])]
@@ -747,11 +742,11 @@ def extract_trial(root: Path, job_root: Path) -> tuple[dict[str, Any], list[dict
     step_timestamps = {int(step.get("step_id")): parse_time(step.get("timestamp")) for step in steps if str(step.get("step_id", "")).isdigit()}
     run_started = parse_time(started_at)
     first_mutation_time = step_timestamps.get(min(mutation_ids)) if mutation_ids else None
-    time_to_first_mutation = round((first_mutation_time - run_started).total_seconds(), 6) if first_mutation_time and run_started else None
+    time_to_first_mutation = seconds_between(run_started, first_mutation_time)
     validation_after = [event for event in validation_events if last_mutation is not None and str(event["step_id"]).isdigit() and int(event["step_id"]) > last_mutation]
     last_mutation_time = step_timestamps.get(last_mutation) if last_mutation is not None else None
     first_validation_time = step_timestamps.get(int(validation_after[0]["step_id"])) if validation_after else None
-    mutation_to_validation = round((first_validation_time - last_mutation_time).total_seconds(), 6) if first_validation_time and last_mutation_time else None
+    mutation_to_validation = seconds_between(last_mutation_time, first_validation_time)
 
     coverage: dict[str, str] = {}
     task_name = str(result.get("task_name") or "") or None
@@ -823,7 +818,7 @@ def extract_trial(root: Path, job_root: Path) -> tuple[dict[str, Any], list[dict
     artifact_paths = [result_path, config_path, trajectory_path, reward_path, ctrf_path]
     if patch["path"]:
         artifact_paths.append(Path(patch["path"]))
-    artifacts = {path.name if path.parent == root else str(path.relative_to(root)): file_record(path) for path in artifact_paths}
+    artifacts = {str(path.relative_to(root)): file_record(path) for path in artifact_paths}
 
     agent_name = first_value(nested(trajectory, "agent", "name"), nested(config, "agent", "name"))
     agent_version = first_value(nested(trajectory, "agent", "version"), nested(result, "agent_result", "metadata", "version"))
@@ -1199,30 +1194,6 @@ def paired_selection(comparability: Sequence[dict[str, Any]], depth: str) -> lis
     } for row in selected]
 
 
-def atomic_write(path: Path, text: str) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
-
-
-def write_json(path: Path, value: Any) -> None:
-    atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-
-
-def write_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> None:
-    atomic_write(path, "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows))
-
-
-def write_csv(path: Path, rows: Sequence[dict[str, Any]], fields: Sequence[str]) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
-    with temporary.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({key: json.dumps(value, ensure_ascii=False, sort_keys=True) if isinstance(value, (dict, list)) else value for key, value in row.items()})
-    temporary.replace(path)
-
-
 def flatten_trial(record: dict[str, Any]) -> dict[str, Any]:
     score = record["score"]["reconciled"]
     return {
@@ -1344,6 +1315,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     generated = output / "generated"
     adjudicated = output / "adjudicated"
+    if output_layout == "expanded" and any(
+        output_inside_input(path.resolve(), inputs) for path in (generated, adjudicated)
+    ):
+        raise ValueError("expanded output directories must not resolve inside an input job/trial")
     output.mkdir(parents=True, exist_ok=True)
     if output_layout == "expanded":
         generated.mkdir(parents=True, exist_ok=True)
@@ -1407,10 +1382,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         write_csv(generated / "selection.csv", selection, selection_fields)
         findings_path = adjudicated / "findings.jsonl"
     if not findings_path.exists():
-        findings_path.write_text("", encoding="utf-8")
+        atomic_write(findings_path, "", create_only=True)
     report_path = output / "report.md"
     if not report_path.exists():
-        report_path.write_text(summary_report(records, candidates, selection, mode, depth), encoding="utf-8")
+        atomic_write(report_path, summary_report(records, candidates, selection, mode, depth), create_only=True)
 
     if html_enabled:
         import render_audit_html
